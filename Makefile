@@ -1,28 +1,24 @@
-PREFIX?=
-BUILD_DIR?=$(shell defaults read com.apple.Xcode PBXProductDirectory 2> /dev/null)
-
-ifeq ($(strip $(BUILD_DIR)),)
-	BUILD_DIR=build
-endif
-
-DEFAULT_BUILDCONFIGURATION=Release-Debug
-
-BUILDCONFIGURATION?=$(DEFAULT_BUILDCONFIGURATION)
-
-# Choose xcodebuild 
-# currently used for build machines
-# XCODEBUILD ?= $(shell if test -d /Xcode4; then echo "/Xcode4/usr/bin/xcodebuild"; else echo "xcodebuild"; fi)
+BUILD_DIR ?= build
+BUILDCONFIGURATION ?= Release
 XCODEBUILD ?= xcodebuild
-#
+DERIVED_DATA = $(abspath $(BUILD_DIR))/DerivedData
+APP = $(DERIVED_DATA)/Build/Products/$(BUILDCONFIGURATION)/Adium.app
+XCODE_PROJECT = -project Adium.xcodeproj -scheme "Adium - Release" \
+	-configuration $(BUILDCONFIGURATION) -destination 'platform=macOS,arch=arm64' \
+	-derivedDataPath "$(DERIVED_DATA)"
+# The pinned MMTabBarView source uses an obsolete Darwin module import. With
+# modules disabled it uses its existing Availability.h include instead.
+ARM64_SETTINGS = ARCHS=arm64 CLANG_ENABLE_MODULES=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=
 
-CP=ditto --rsrc
-RM=rm
-
-.PHONY: all adium clean localizable-strings latest test astest install
+.PHONY: all adium release-arm64 clean localizable-strings latest test astest install
 
 adium:
-	$(XCODEBUILD) -version
-	$(XCODEBUILD) -project Adium.xcodeproj -configuration $(BUILDCONFIGURATION) CFLAGS="$(ADIUM_CFLAGS)" $(ADIUM_NIGHTLY_FLAGS) build
+	@test -f Dependencies/MMTabBarView/MMTabBarView/MMTabBarView.xcodeproj/project.pbxproj || \
+		{ echo 'Initialize MMTabBarView: git submodule update --init' >&2; exit 1; }
+	$(XCODEBUILD) $(XCODE_PROJECT) $(ARM64_SETTINGS) CFLAGS="$(ADIUM_CFLAGS)" $(ADIUM_NIGHTLY_FLAGS) build
+
+release-arm64: adium
+	/bin/bash Release/package-arm64.sh "$(APP)" "$(abspath $(BUILD_DIR))/releases"
 
 test:
 	$(XCODEBUILD) -version
@@ -30,13 +26,12 @@ test:
 astest:
 	osascript unittest\ runner.applescript | tr '\r' '\n'
 
-install:
+install: adium
 	mkdir -p ~/Applications
-	cp -R build/$(BUILDCONFIGURATION)/Adium.app ~/Applications/
+	/usr/bin/rsync -a --extended-attributes --delete-after "$(APP)/" ~/Applications/Adium.app/
 
 clean:
-	$(XCODEBUILD) -version
-	$(XCODEBUILD) -project Adium.xcodeproj -configuration $(BUILDCONFIGURATION) $(ADIUM_NIGHTLY_FLAGS) clean
+	$(XCODEBUILD) $(XCODE_PROJECT) $(ARM64_SETTINGS) $(ADIUM_NIGHTLY_FLAGS) clean
 
 localizable-strings:
 	mkdir tmp || true

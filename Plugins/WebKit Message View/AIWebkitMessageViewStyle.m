@@ -363,6 +363,10 @@
 		}
 	}
 	
+	// Some styles put all their rules in the variant stylesheet.
+	NSString *baseStylesheet = (styleVersion >= 3 && [styleBundle pathForResource:@"main" ofType:@"css"])
+		? @"@import url( \"main.css\" );" : @"";
+
 	//Old styles may be using an old custom 4 parameter baseHTML.  Styles version 3 and higher should
 	//be using the bundled (or a custom) 5 parameter baseHTML.
 	if ((styleVersion < 3) && usingCustomTemplateHTML) {
@@ -374,7 +378,7 @@
 	} else {		
 		templateHTML = [NSMutableString stringWithFormat:baseHTML,						//Template
 			[[NSURL fileURLWithPath:stylePath] absoluteString],							//Base path
-			styleVersion < 3 ? @"" : @"@import url( \"main.css\" );",					//Import main.css for new enough styles
+			baseStylesheet,
 			[self pathForVariant:self.activeVariant],									//Variant path
 			headerContent,
 			(footerHTML ? footerHTML : @"")];

@@ -30,11 +30,7 @@
 //omg crawsslinkz
 #import "AILoggerPlugin.h"
 
-//LMX
-#import <LMX/LMXParser.h>
-#import <Adium/AIXMLElement.h>
 #import <AIUtilities/AIStringAdditions.h>
-#import "unistd.h"
 #import <AIUtilities/ISO8601DateFormatter.h>
 #import <Adium/AIContactControllerProtocol.h>
 #import <Adium/AIHTMLDecoder.h>
@@ -158,7 +154,7 @@ static DCMessageContextDisplayPlugin *sharedInstance = nil;
 /*!
  * @brief Retrieve the message history for a particular chat
  *
- * Asks AILoggerPlugin for the path to the right file, and then uses LMX to parse that file backwards.
+ * Asks AILoggerPlugin for the paths to the right files and reads the newest messages from them.
  */
 - (NSArray *)contextForChat:(AIChat *)chat
 {
@@ -177,32 +173,36 @@ static DCMessageContextDisplayPlugin *sharedInstance = nil;
 {
 	//If there's no log there, there's no message history. Bail out.
 	NSArray *logPaths = [AILoggerPlugin sortedArrayOfLogFilesForChat:chat];
-	
+
 	if(!logPaths || linesLeftToFind == 0) return nil;
-	
+
 	NSString *logObjectUID = chat.name;
 	if (!logObjectUID) logObjectUID = chat.listObject.UID;
 	logObjectUID = [logObjectUID safeFilenameString];
-	
+
 	AIHTMLDecoder *decoder = [AIHTMLDecoder decoder];
-	
+
 	NSString *baseLogPath = [[AILoggerPlugin logBasePath] stringByAppendingPathComponent:
-							 [AILoggerPlugin relativePathForLogWithObject:logObjectUID onAccount:chat.account]];	
+							 [AILoggerPlugin relativePathForLogWithObject:logObjectUID onAccount:chat.account]];
 
-	
 	//Initialize a place to store found messages
-	NSMutableArray *outerFoundContentContexts = [NSMutableArray arrayWithCapacity:linesLeftToFind]; 
+	NSMutableArray *outerFoundContentContexts = [NSMutableArray arrayWithCapacity:linesLeftToFind];
 
-	//Iterate over the elements of the log path array.
-	NSEnumerator *pathsEnumerator = [logPaths objectEnumerator];
-	NSString *logPath = nil;
-	while (linesLeftToFind > 0 && (logPath = [pathsEnumerator nextObject])) {
+	//Get the service name from the path name
+	NSString *serviceName = [[[baseLogPath stringByDeletingLastPathComponent] lastPathComponent] componentsSeparatedByString:@"."].firstObject;
+	AIListObject *account = chat.account;
+	NSString	 *accountID = [NSString stringWithFormat:@"%@.%@", account.service.serviceID, account.UID];
+
+	//Iterate over the logs, newest first, until enough messages are found
+	for (NSString *logFileName in logPaths) {
+		if (linesLeftToFind <= 0) break;
+
 		//If it's not a .chatlog, ignore it.
-		if (![logPath hasSuffix:@".chatlog"])
+		if (![logFileName hasSuffix:@".chatlog"])
 			continue;
-				
+
 		//Stick the base path on to the beginning
-		logPath = [baseLogPath stringByAppendingPathComponent:logPath];
+		NSString *logPath = [baseLogPath stringByAppendingPathComponent:logFileName];
 
 		//By default, the xmlFilePath is the chat log file/bundle... if we find that the chatlog is a bundle, we'll use the xml file inside.
 		NSString *xmlFilePath = logPath;
@@ -210,243 +210,103 @@ static DCMessageContextDisplayPlugin *sharedInstance = nil;
 		BOOL isDir;
 		if ([[NSFileManager defaultManager] fileExistsAtPath:logPath isDirectory:&isDir]) {
 			/* If we have a chatLog bundle, we want to get the text content for the xml file inside */
-			NSString *baseURL;
 			if (isDir) {
-				baseURL = logPath;
+				[decoder setBaseURL:logPath];
 				xmlFilePath = [logPath stringByAppendingPathComponent:
 							   [[[logPath lastPathComponent] stringByDeletingPathExtension] stringByAppendingPathExtension:@"xml"]];
 			} else {
-				baseURL = nil;
+				[decoder setBaseURL:nil];
 			}
-			[decoder setBaseURL:baseURL];
 		}
 
-		//Initialize the found messages array and element stack for us-as-delegate
+		NSData *xmlData = [NSData dataWithContentsOfFile:xmlFilePath];
+		if (![xmlData length]) continue;
+
+		NSXMLDocument *document = [[[NSXMLDocument alloc] initWithData:xmlData
+															   options:NSXMLNodePreserveCDATA | NSXMLNodeLoadExternalEntitiesNever
+																 error:NULL] autorelease];
+		if (!document) {
+			//The log may be malformed (e.g. truncated after a crash); the tidying parser copes with that
+			document = [[[NSXMLDocument alloc] initWithData:xmlData
+												options:NSXMLDocumentTidyXML | NSXMLNodeLoadExternalEntitiesNever
+													  error:NULL] autorelease];
+		}
+		if (!document) continue;
+
 		NSMutableArray *foundMessages = [NSMutableArray arrayWithCapacity:linesLeftToFind];
-		NSMutableArray *elementStack = [NSMutableArray array];
 
-		//Create the parser and set ourselves as the delegate
-		LMXParser *parser = [LMXParser parser];
-		[parser setDelegate:self];
+		//Walk the top-level elements backwards, collecting the newest messages first
+		for (NSXMLNode *node in [[[document rootElement] children] reverseObjectEnumerator]) {
+			if ((NSInteger)[foundMessages count] >= linesLeftToFind) break;
+			if ([node kind] != NSXMLElementKind) continue;
 
-		//Set up info needed by elementStarted to create content objects.
-		NSMutableDictionary *contextInfo = nil;
-		{
-			//Get the service name from the path name
-			NSString *serviceName = [[[[[logPath stringByDeletingLastPathComponent] stringByDeletingLastPathComponent] lastPathComponent] componentsSeparatedByString:@"."] objectAtIndex:0U];
+			NSXMLElement *element = (NSXMLElement *)node;
+			NSString *elementName = [element name];
 
-			AIListObject *account = chat.account;
-			NSString	 *accountID = [NSString stringWithFormat:@"%@.%@", account.service.serviceID, account.UID];
-
-			contextInfo = [NSMutableDictionary dictionaryWithObjectsAndKeys:
-						   serviceName, @"Service name",
-						   account, @"Account",
-						   accountID, @"Account ID",
-						   chat, @"Chat",
-						   decoder, @"AIHTMLDecoder",
-						   [NSValue valueWithPointer:&linesLeftToFind], @"LinesLeftToFindValue",
-						   foundMessages, @"FoundMessages",
-						   elementStack, @"ElementStack",
-                           [NSNumber numberWithBool:alsoStatus], @"AlsoAllowStatus",
-						   nil];
-			[parser setContextInfo:(void *)contextInfo];
-		}
-
-		//Open up the file we need to read from, and seek to the end (this is a *backwards* parser, after all :)
-		NSFileHandle *file = [NSFileHandle fileHandleForReadingAtPath:xmlFilePath];
-		[file seekToEndOfFile];
-		
-		//Set up some more doohickeys and then start the parse loop
-		NSInteger readSize = 4 * getpagesize(); //Read 4 pages at a time.
-		NSMutableData *chunk = [NSMutableData dataWithLength:readSize];
-		int fd = [file fileDescriptor];
-		off_t offset = [file offsetInFile];
-		enum LMXParseResult result = LMXParsedIncomplete;
-
-		// These set of file's autorelease pool.
-		NSAutoreleasePool *parsingAutoreleasePool = [[NSAutoreleasePool alloc] init];
-		
-		@try {
-			do {
-				// The location we're going to read for *this* set of reads.
-				off_t readOffset = offset - readSize;
-				
-				if (readOffset < 0) {
-					// Decrease it by the amount we're over.
-					readSize += (NSInteger)readOffset;
-					// Start from the beginning.
-					readOffset = 0;
+			if ([elementName isEqualToString:@"message"]) {
+				NSString *timeString = [[element attributeForName:@"time"] stringValue];
+				if (!timeString) {
+					NSLog(@"Null message context display time for %@", element);
+					continue;
 				}
-				
-				if (chunk.length != readSize) {
-					// In case we short-read last time, or we're reading a smaller amount this time.
-					[chunk setLength:readSize];				
-				}
-				
-				char *buf = [chunk mutableBytes];
-				
-				//Seek to it and read greedily until we hit readSize or run out of file.
-				NSInteger idx = 0;
-				ssize_t amountRead = 0;
-				for (amountRead = 0; idx < readSize; idx += amountRead) { 
-					amountRead = pread(fd, buf + idx, readSize, readOffset + idx); 
-					if (amountRead <= 0) break;
-				}
-				
-				if (idx != readSize) {
-					// If we short read, we don't want to read unknown buffer contents.
-					[chunk setLength:idx];
-				}
-				
-				// Adjust the real offset
-				offset -= idx;
-				
-				//Parse
-				result = [parser parseChunk:chunk];
-				
-				//Continue to parse as long as we need more elements, we have data to read, and LMX doesn't think we're done.
-			} while ([foundMessages count] < linesLeftToFind && offset > 0 && result != LMXParsedCompletely);
 
-		} @catch (id theException) {
-			AILogWithSignature(@"Error \"%@\" while parsing %@; foundMessages at that point was %@, and the chunk to be parsed was %@",
-							   theException, logPath, 
-							   foundMessages, chunk);
+				NSDate		*timeVal = [formatter dateFromString:timeString];
+				NSString	*senderUID = [[element attributeForName:@"sender"] stringValue];
+				NSString	*autoreplyAttribute = [[element attributeForName:@"auto"] stringValue];
+				NSString	*sender = [NSString stringWithFormat:@"%@.%@", serviceName, senderUID];
+				BOOL		sentByMe = ([sender isEqualToString:accountID]);
 
-		} @finally {
-			//Drain our autorelease pool.
-			[parsingAutoreleasePool release];
-			
-			//Be a good citizen and close the file
-			[file closeFile];
-			
-			//Add our locals to the outer array; we're probably looping again.
-			AILog(@"Context: %lu messages from %@: %@", (unsigned long)foundMessages.count, [xmlFilePath lastPathComponent], foundMessages);
-			[outerFoundContentContexts replaceObjectsInRange:NSMakeRange(0, 0) withObjectsFromArray:foundMessages];
-			linesLeftToFind -= [outerFoundContentContexts count];
-		}
-	}
-	
-	if (linesLeftToFind > 0) {
-		AILogWithSignature(@"Unable to find %lu logs for %@; we needed %lu more", (unsigned long)linesToDisplay, chat, (unsigned long)linesLeftToFind);
-	}
-	
-	return outerFoundContentContexts;
-}
-
-#pragma mark LMX delegate
-
-- (void)parser:(LMXParser *)parser elementEnded:(NSString *)elementName
-{
-	NSMutableDictionary *contextInfo = [parser contextInfo];
-	NSMutableArray *elementStack = [contextInfo objectForKey:@"ElementStack"];
-	
-	if ([elementName isEqualToString:@"message"] || ([[contextInfo valueForKey:@"AlsoAllowStatus"] boolValue] && [elementName isEqualToString:@"status"])) {
-		[elementStack insertObject:[AIXMLElement elementWithName:elementName] atIndex:0U];
-	}
-	else if ([elementStack count]) {
-		AIXMLElement *element = [AIXMLElement elementWithName:elementName];
-		[(AIXMLElement *)[elementStack objectAtIndex:0U] insertObject:element atIndex:0U];
-		[elementStack insertObject:element atIndex:0U];
-	}
-}
-
-- (void)parser:(LMXParser *)parser foundCharacters:(NSString *)string
-{
-	NSMutableDictionary *contextInfo = [parser contextInfo];
-	NSMutableArray *elementStack = [contextInfo objectForKey:@"ElementStack"];
-	
-	if ([elementStack count])
-		[(AIXMLElement *)[elementStack objectAtIndex:0U] insertObject:string atIndex:0U];
-}
-
-- (void)parser:(LMXParser *)parser elementStarted:(NSString *)elementName attributes:(NSDictionary *)inAttributes
-{
-	NSMutableDictionary *contextInfo = [parser contextInfo];
-	NSMutableArray *elementStack = [contextInfo objectForKey:@"ElementStack"];
-	
-	if ([elementStack count]) {
-		AIXMLElement *element = [elementStack objectAtIndex:0U];
-		if (inAttributes) {
-			[element setAttributeNames:[inAttributes allKeys] values:[inAttributes allValues]];
-		}
-		
-		NSMutableArray	*foundMessages = [contextInfo objectForKey:@"FoundMessages"];
-		NSInteger	 *linesLeftToFind = [[contextInfo objectForKey:@"LinesLeftToFindValue"] pointerValue];
-		
-		if ([elementName isEqualToString:@"message"]) {
-			//A message element has started!
-			//This means that we have all of this message now, and therefore can create a single content object from the AIXMLElement tree and then throw away that tree.
-			//This saves memory when a message element contains many elements (since each one is represented by an AIXMLElement sub-tree in the AIXMLElement tree, as opposed to a simple NSAttributeRun in the NSAttributedString of the content object).
-
-			NSString     *serviceName = [contextInfo objectForKey:@"Service name"];
-			AIListObject *account     = [contextInfo objectForKey:@"Account"];
-			NSString     *accountID   = [contextInfo objectForKey:@"Account ID"];
-			AIChat       *chat        = [contextInfo objectForKey:@"Chat"];
-			
-			//Set up some doohickers.
-			NSDictionary	*attributes = [element attributes];
-			NSString		*timeString = [attributes objectForKey:@"time"];
-			//Create the context object
-			if (timeString) {
-				NSDate *timeVal = [formatter dateFromString:timeString];
-
-				NSString		*autoreplyAttribute = [attributes objectForKey:@"auto"];
-				NSString		*sender = [NSString stringWithFormat:@"%@.%@", serviceName, [attributes objectForKey:@"sender"]];
-				BOOL			sentByMe = ([sender isEqualToString:accountID]);
-				
 				/*don't fade the messages if they're within the last 5 minutes
 				 *since that will be resuming a conversation, not starting a new one.
-				 *Why the class trickery? Less code duplication, clearer what is actually different between the two cases.
 				 */
 				Class messageClass = (-[timeVal timeIntervalSinceNow] > 300.0) ? [AIContentContext class] : [AIContentMessage class];
-				
+
 				AIListContact *listContact = nil;
-				
 				if (chat.isGroupChat) {
-					listContact = [chat.account contactWithUID:[attributes objectForKey:@"sender"]];
+					listContact = [chat.account contactWithUID:senderUID];
 				} else {
 					listContact = chat.listObject;
 				}
-				
-				AIContentMessage *message = [messageClass messageInChat:chat 
+
+				NSMutableString *innerXML = [NSMutableString string];
+				for (NSXMLNode *child in [element children]) {
+					[innerXML appendString:[child XMLString]];
+				}
+
+				AIContentMessage *message = [messageClass messageInChat:chat
 															 withSource:(sentByMe ? account : listContact)
 															destination:(sentByMe ? (chat.isGroupChat ? nil : chat.listObject) : account)
 																   date:timeVal
-																message:[[contextInfo objectForKey:@"AIHTMLDecoder"] decodeHTML:[element contentsAsXMLString]]
+																message:[decoder decodeHTML:innerXML]
 															  autoreply:(autoreplyAttribute && [autoreplyAttribute caseInsensitiveCompare:@"true"] == NSOrderedSame)];
-				
+
 				//Don't log this object
 				[message setPostProcessContent:NO];
 				[message setTrackContent:NO];
-				
+
 				//Add it to the array (in front, since we're working backwards, and we want the array in forward order)
 				[foundMessages insertObject:message atIndex:0];
-			} else {
-				NSLog(@"Null message context display time for %@",element);
+
+			} else if (alsoStatus && [elementName isEqualToString:@"status"]) {
+				NSString *timeString = [[element attributeForName:@"time"] stringValue];
+				if (timeString) {
+					NSDate *timeVal = [formatter dateFromString:timeString];
+					AIContentStatus *status = [[[AIContentStatus alloc] initWithChat:chat source:nil destination:nil date:timeVal] autorelease];
+					[foundMessages insertObject:status atIndex:0];
+				}
 			}
-		} else if ([[contextInfo valueForKey:@"AlsoAllowStatus"] boolValue] && [elementName isEqualToString:@"status"]) {
-            
-			AIChat          *chat = [contextInfo objectForKey:@"Chat"];
-			
-			NSDictionary	*attributes = [element attributes];
-			NSString		*timeString = [attributes objectForKey:@"time"];
-			
-			if (timeString) {
-				NSDate *timeVal = [formatter dateFromString:timeString];
-                
-                AIContentStatus *status = [[AIContentStatus alloc] initWithChat:chat source:nil destination:nil date:timeVal];
-                
-                [foundMessages insertObject:status atIndex:0];
-                [status release];
-            }
-        }
-		
-		[elementStack removeObjectAtIndex:0U];
-		if ([foundMessages count] == *linesLeftToFind) {
-			if ([elementStack count]) [elementStack removeAllObjects];
-			[parser abortParsing];
 		}
+
+		AILog(@"Context: %lu messages from %@", (unsigned long)foundMessages.count, [xmlFilePath lastPathComponent]);
+		[outerFoundContentContexts replaceObjectsInRange:NSMakeRange(0, 0) withObjectsFromArray:foundMessages];
+		linesLeftToFind -= [foundMessages count];
 	}
+
+	if (linesLeftToFind > 0) {
+		AILogWithSignature(@"Unable to find %lu logs for %@; we needed %lu more", (unsigned long)linesToDisplay, chat, (unsigned long)linesLeftToFind);
+	}
+
+	return outerFoundContentContexts;
 }
 
 @end
